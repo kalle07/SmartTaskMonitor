@@ -1,5 +1,5 @@
 # SmartTaskMonitor
-<b>Small Tray-Icons for Task-Bar next to your clock: Drives, CPU, GPU, Network</b><br>
+<b>Small Tray-Icons for Task-Bar next to your clock: Drives, CPU, GPU, Network or a small overlay window</b><br>
 selfrunning no install!
 <br>
 => only Windows! (Nvidia and AMD GPU)<br><br>
