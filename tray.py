@@ -8,41 +8,22 @@ import os
 import sys
 import time
 import psutil
-import pythoncom
 import wmi
 #import ctypes
-import pynvml
-from pynvml import *
-# from pynvml import nvmlDeviceGetTemperature, nvmlDeviceGetTemperatureThreshold, NVML_TEMPERATURE_GPU, NVML_TEMPERATURE_THRESHOLD_GPU_MAX, nvmlInit, nvmlShutdown, nvmlDeviceGetHandleByIndex, nvmlDeviceGetUtilizationRates, nvmlDeviceGetMemoryInfo, nvmlDeviceGetCount, nvmlDeviceGetName
 from difflib import get_close_matches
 import subprocess  # Importieren Sie subprocess
 import tempfile
 import shutil
 
+from metrics_store import metrics_store
+
+MONITOR_POLL_INTERVAL_SECONDS = 2.0
+DRIVE_ICON_INITIAL_DELAY_SECONDS = 2.0
+DRIVE_ICON_STAGGER_SECONDS = 0.5
+
+from display_styles import DRIVE_COLOR_RGB, get_drive_activity_color
 
 
-
-DLL_NAME = "LibreHardwareMonitorLib.dll"
-
-def get_dll_path() -> str:
-    """Resolves DLL path: checks next to executable first, then falls back to bundled _MEIPASS."""
-    if getattr(sys, 'frozen', False):
-        base_dir = os.path.dirname(os.path.abspath(sys.executable))
-    else:
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-
-    external_path = os.path.join(base_dir, DLL_NAME)
-    if os.path.exists(external_path):
-        print(f"[INFO] Using external DLL: {external_path}")
-        return external_path
-
-    if hasattr(sys, '_MEIPASS'):
-        bundled_path = os.path.join(sys._MEIPASS, DLL_NAME)
-        if os.path.exists(bundled_path):
-            print(f"[INFO] Using bundled DLL: {bundled_path}")
-            return bundled_path
-
-    raise FileNotFoundError(f"{DLL_NAME} not found next to executable or in bundled resources.")
 
 
 icons = {}
@@ -54,10 +35,7 @@ icon_lock = threading.Lock()
 
 
 COLOR_MAP = {
-    "gray": (160, 160, 160, 255),
-    "green": (0, 128, 0, 255),
-    "red": (128, 0, 0, 255),
-    "yellow": (220, 220, 0, 255)
+    name: (*rgb, 255) for name, rgb in DRIVE_COLOR_RGB.items()
 }
 
 
@@ -69,7 +47,9 @@ def start_monitor_thread(target, *args, **kwargs):
 
 shutdown_event = Event()
 thread_refs = []
-shutdown_requested = threading.Event() 
+shutdown_requested = threading.Event()
+_active_hardware_info = None
+_active_display_mode = "tray"
 
 
 def get_resource_path(relative_path: str) -> str:
@@ -163,21 +143,8 @@ def format_speed_custom(value_kb):
 
 # drive icon
 def get_color(read_active, write_active, read_mb=0, write_mb=0):
-    if read_mb < 2 and write_mb < 2:
-        return "gray"
-    elif read_mb >= 2 and write_mb >= 2:
-        ratio = read_mb / write_mb if write_mb != 0 else float('inf')
-        if 1/5 <= ratio <= 5:
-            return "yellow"
-        elif write_mb > read_mb:
-            return "red"
-        else:
-            return "green"
-    elif write_mb >= 2:
-        return "red"
-    elif read_mb >= 2:
-        return "green"
-    return "gray"
+    """Compatibility wrapper around the shared tray/overlay drive color rule."""
+    return get_drive_activity_color(read_mb, write_mb)
 
 
 def _set_icon_color(key, color):
@@ -323,22 +290,6 @@ def _on_quit(icon_inst=None, item=None):
     stop_all_tray_icons()
     print("[INFO] Alle Trays beendet.")
     
-    # 3. NVIDIA NVML sauber beenden
-    try:
-        pynvml.nvmlShutdown()
-    except Exception:
-        pass
-    print("[INFO] Nvidia shut down.")
-
-    # 4. Release CLR/Pythonnet to unload LHM DLL handles
-    try:
-        import clr
-        clr.Cleanup()
-    except Exception:
-        pass
-    print("[INFO] CLR released.")
-
-
     time.sleep(0.1)
     shutdown_requested.set()
 
@@ -354,17 +305,12 @@ def _on_restart(icon_inst=None, item=None):
 
     # 2. Tray-Icons stoppen
     stop_all_tray_icons()
-
-    # 3. pynvml sauber beenden
-    try:
-        pynvml.nvmlShutdown()
-    except Exception:
-        pass
-
     time.sleep(0.1)
 
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    startdir_path = os.path.join(base_dir, "startdir.txt")
+    base_dir = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+    candidates = [os.path.join(getattr(sys, "_MEIPASS", base_dir), "startdir.txt"),
+                  os.path.join(base_dir, "startdir.txt")]
+    startdir_path = next((path for path in candidates if os.path.isfile(path)), candidates[0])
     print("[INFO] Start Folder lesen")
     try:
         with open(startdir_path, "r", encoding="utf-8") as f:
@@ -375,6 +321,7 @@ def _on_restart(icon_inst=None, item=None):
         print(f"[ERROR] Fehler beim Lesen der startdir.txt: {e}")
         if icon_inst:
             icon_inst.stop()
+        shutdown_requested.set()
         return
 
     exe_dir = os.path.dirname(executable_path)
@@ -398,6 +345,7 @@ def _on_restart(icon_inst=None, item=None):
         print(f"[INFO] EXE gestartet!")
     except Exception as e:
         print(f"[ERROR] Fehler beim Start via Popen: {e}")
+        shutdown_requested.set()
         return
     print("[INFO] Old Instance EXIT")
     time.sleep(0.5)
@@ -427,12 +375,19 @@ def update_tray_tooltip(key, tooltip_text):
         except Exception as e:
             print(f"[WARN] Tooltip konnte nicht gesetzt werden für {key}: {e}")
 
-def update_net_icons(adapter_name, send_kb, recv_kb, selected_components):
+def update_net_icons(adapter_name, send_kb, recv_kb, selected_components, publish_metrics=True):
+    if publish_metrics:
+        metrics_store.update("network", adapter_name, {
+            "send_kb_s": max(0.0, float(send_kb)),
+            "recv_kb_s": max(0.0, float(recv_kb)),
+        })
+    if _active_display_mode != "tray":
+        return
+
     menu = Menu(
         MenuItem("Restart", lambda icon_inst, item: _on_restart(icon_inst, item)),
         MenuItem("Exit", lambda icon_inst, item: _on_quit(icon_inst, item))
     )
-
 
     def update_icon(direction, value_kb):
         if not selected_components['network']:
@@ -463,575 +418,532 @@ def update_net_icons(adapter_name, send_kb, recv_kb, selected_components):
     update_icon("RECV", recv_kb)
 
 
-def sort_selected_drives(drive_selections, device_map):
-    items = [(dev, part) for dev, parts in device_map.items() for part in parts]
-    
-    # Zugriff auf 'letter' für Sortierung
-    sorted_items = sorted(items, key=lambda x: x[1]['letter'].upper(), reverse=True)
-    
-    # Auch drive_selections sortieren anhand des zweiten Elements (Laufwerksbuchstabe)
-    return sorted(drive_selections, key=lambda x: x[1].upper(), reverse=True)
+def initialize_network_tray_icons(adapter_names, selected_components):
+    """Register network icons before the delayed drive-icon sequence starts."""
+    if _active_display_mode != "tray" or not selected_components.get("network"):
+        return
+
+    for adapter_name in sorted({str(name) for name in adapter_names if name}):
+        update_net_icons(
+            adapter_name,
+            0.0,
+            0.0,
+            selected_components,
+            publish_metrics=False,
+        )
 
 
-def start_drive_icons(hardware_info, device_map, drive_selections):
-    print("Starting tray icons for selected drives...")
-    menu = Menu(
-        MenuItem("Restart", lambda icon_inst, item: _on_restart(icon_inst, item)),
-        MenuItem("Exit", lambda icon_inst, item: _on_quit(icon_inst, item))
+def sort_selected_drives(drive_selections, device_map=None):
+    """Return the desired visible order: C: first, then letters ascending."""
+    selections = list(drive_selections or [])
+
+    def drive_letter(selection):
+        return str(selection[1]).strip().rstrip(":\\/ ").upper()
+
+    c_drives = [item for item in selections if drive_letter(item) == "C"]
+    other_drives = [item for item in selections if drive_letter(item) != "C"]
+
+    # This function describes the order the user must SEE in the notification
+    # area: C first, followed by the remaining drive letters A -> Z.
+    # start_drive_icons() reverses this list because Windows displays newly
+    # registered icons in front of previously registered icons.
+    c_drives.sort(key=lambda item: str(item[0]).upper())
+    other_drives.sort(
+        key=lambda item: (drive_letter(item), str(item[0]).upper())
     )
+    return c_drives + other_drives
 
 
-    sorted_drive_selections = sort_selected_drives(drive_selections, device_map)
+def start_drive_icons(
+    hardware_info,
+    device_map,
+    drive_selections,
+    non_drive_ready_event=None,
+):
+    """Register drive icons after other tray icons, one at a time.
 
-    for index, (dev, part) in enumerate(sorted_drive_selections):
-        icon_label = part.strip(":")
-        icon_key = f"{dev}_{part}"
-        icon_title = f"{index}_SmartTaskTool_{icon_label}"
+    Waiting for the first complete non-drive presentation cycle prevents CPU,
+    RAM, GPU, or network icons from being inserted between drive registrations.
+    """
+    # sort_selected_drives() defines the order users should SEE in Explorer.
+    # Windows inserts each newly registered notification icon in front of the
+    # previously registered drive icons, so registration must use the reverse
+    # of that visual order.
+    visible_drive_order = sort_selected_drives(drive_selections, device_map)
+    registration_order = list(reversed(visible_drive_order))
+    if not registration_order:
+        return
 
-        image = create_icon(COLOR_MAP["gray"], icon_label)
-        icon = Icon(icon_title, image, menu=menu)
-        icons[icon_key] = {"icon": icon, "label": icon_label}
-        current_colors[icon_key] = "gray"
-        last_colors[icon_key] = None
-        stop_event = threading.Event()
-        stop_events[icon_key] = stop_event
+    def load_drive_icons():
+        # Do not begin the drive queue until all non-drive tray icons have had
+        # their first registration attempt. Check shutdown periodically so
+        # Exit/Restart can cancel this wait immediately.
+        if non_drive_ready_event is not None:
+            while not shutdown_event.is_set():
+                if non_drive_ready_event.wait(0.1):
+                    break
+            if shutdown_event.is_set():
+                return
 
-        icon.run_detached()
+        # The 2-second grace period starts only after the non-drive icons have
+        # been registered, rather than racing the first 2-second metric sample.
+        if shutdown_event.wait(DRIVE_ICON_INITIAL_DELAY_SECONDS):
+            return
 
-        threading.Thread(target=_icon_updater, args=(icon_key, stop_event), daemon=True).start()
-        time.sleep(0.2)
+        print("Starting tray icons for selected drives...")
+        menu = Menu(
+            MenuItem("Restart", lambda icon_inst, item: _on_restart(icon_inst, item)),
+            MenuItem("Exit", lambda icon_inst, item: _on_quit(icon_inst, item)),
+        )
 
-    print("Started Icons:")
-    for key, value in icons.items():
-        print(f"  {key}: {value}")
+        for index, (dev, part) in enumerate(registration_order):
+            if shutdown_event.is_set():
+                break
+
+            icon_label = str(part).strip().rstrip(":\\/ ")
+            icon_key = f"{dev}_{part}"
+            icon_title = f"{index}_SmartTaskTool_{icon_label}"
+
+            try:
+                image = create_icon(COLOR_MAP["gray"], icon_label)
+                icon = Icon(icon_title, image, menu=menu)
+                icons[icon_key] = {"icon": icon, "label": icon_label}
+                current_colors[icon_key] = "gray"
+                last_colors[icon_key] = None
+                stop_event = threading.Event()
+                stop_events[icon_key] = stop_event
+
+                icon.run_detached()
+                threading.Thread(
+                    target=_icon_updater,
+                    args=(icon_key, stop_event),
+                    daemon=True,
+                ).start()
+                print(f"Created drive tray icon: {icon_label}")
+            except Exception as exc:
+                print(f"[WARN] Could not create tray icon for {icon_label}: {exc}")
+
+            # Wait between registrations, but not after the final icon. The
+            # event wait is interruptible so Exit/Restart does not leave a
+            # delayed icon-creation worker behind.
+            if index < len(registration_order) - 1:
+                if shutdown_event.wait(DRIVE_ICON_STAGGER_SECONDS):
+                    break
+
+        print("Drive tray icon registration finished.")
+
+    # Keep the synchronized hardware polling worker free to start immediately.
+    # The drive icons are registered after a short grace period in a separate
+    # tracked worker, with one half-second gap between registrations.
+    start_monitor_thread(load_drive_icons)
 
 
-def start_tray_monitoring(hardware_info: dict, selected_components: dict, dll_path: str) -> None:
-    """Starts background monitoring threads and system tray icons."""
+def start_tray_monitoring(
+    hardware_info: dict,
+    selected_components: dict,
+    display_mode: str = "tray",
+) -> None:
+    """Start one synchronized polling worker for every selected monitor."""
     if not isinstance(selected_components, dict):
         raise ValueError("selected_components muss ein Dictionary sein")
 
-    expected_keys = ['cpu', 'ram', 'gpu', 'network', 'drives']
+    expected_keys = ["cpu", "ram", "gpu", "network", "drives"]
     for key in expected_keys:
         if key not in selected_components:
             raise KeyError(f"selected_components fehlt: '{key}'")
         value = selected_components[key]
-        if key == 'drives':
+        if key == "drives":
             if not isinstance(value, list):
                 raise TypeError(f"'{key}' muss eine Liste sein.")
             if not all(isinstance(item, tuple) and len(item) == 2 for item in value):
                 raise ValueError(f"Jedes Element in '{key}' muss ein Tuple mit zwei Elementen sein.")
-        else:
-            if not isinstance(value, bool):
-                raise TypeError(f"'{key}' muss ein Boolean sein.")
+        elif not isinstance(value, bool):
+            raise TypeError(f"'{key}' muss ein Boolean sein.")
 
-    print("Starting tray monitoring...")
+    if display_mode not in {"tray", "overlay"}:
+        raise ValueError(f"Unsupported display mode: {display_mode!r}")
 
-    menu = Menu(
-        MenuItem("Restart", lambda icon_inst, item: _on_restart(icon_inst, item)),
-        MenuItem("Exit", lambda icon_inst, item: _on_quit(icon_inst, item))
+    global _active_hardware_info, _active_display_mode
+    _active_hardware_info = hardware_info
+    _active_display_mode = display_mode
+    metrics_store.clear()
+    print(
+        f"Starting monitoring in {display_mode} mode "
+        f"(all metrics every {MONITOR_POLL_INTERVAL_SECONDS:g}s)..."
     )
 
-    def update_cpu(percent):  # Dummy-Wert, tatsächliche Auswertung erfolgt kontrolliert
-        if not selected_components['cpu']:
+    menu = None
+    if display_mode == "tray":
+        menu = Menu(
+            MenuItem("Restart", lambda icon_inst, item: _on_restart(icon_inst, item)),
+            MenuItem("Exit", lambda icon_inst, item: _on_quit(icon_inst, item)),
+        )
+
+    gpu_info_list = hardware_info.get("gpu_info", [])
+    gpu_backend = hardware_info.get("_gpu_backend")
+
+    # The drive queue is released only after the first complete non-drive tray
+    # update, making icon registration order deterministic in the notification
+    # area. If no non-drive components are selected, the normal 2-second delay
+    # starts immediately.
+    non_drive_icons_ready = threading.Event()
+    if not any(
+        selected_components[name] for name in ("cpu", "ram", "gpu", "network")
+    ):
+        non_drive_icons_ready.set()
+
+    def render_cpu_icon(metric: dict | None) -> None:
+        if display_mode != "tray" or not metric:
             return
-
-        # CPU-Werte kontrolliert ermitteln
-        try:
-            logical = psutil.cpu_count(logical=True)
-            physical = psutil.cpu_count(logical=False)
-            cpu_percentages = psutil.cpu_percent(interval=None, percpu=True)
-
-            num_cores = logical if logical else physical
-            core_usages = cpu_percentages[:num_cores]
-
-            if not core_usages:
-                raise ValueError("Keine CPU-Werte erhalten.")
-
-            avg_cpu_percent = sum(core_usages) / len(core_usages)
-            percent = round_to_nearest_five(avg_cpu_percent)
-        except Exception as e:
-            print(f"[ERROR] CPU-Auswertung fehlgeschlagen: {e}")
-            percent = 0
-            core_usages = []
-            num_cores = 0
-
-        # Icon-Update
-        image = create_bar_icon(percent, "CPU")
+        percent = float(metric.get("percent") or 0.0)
         key = "CPU_USAGE"
+        image = create_bar_icon(percent, "CPU")
         if key not in icons:
             icon = Icon(key, image, menu=menu)
             icons[key] = {"icon": icon, "label": "CPU"}
-            print(f"Created CPU icon")
             threading.Thread(target=icon.run, daemon=True).start()
         else:
             icons[key]["icon"].icon = image
+        core_values = metric.get("core_percentages") or []
+        tooltip = f"{len(core_values)} Cores: " + " | ".join(
+            f"{float(value):.0f}%" for value in core_values
+        )
+        update_tray_tooltip(key, tooltip[:127])
 
-        # Tooltip
-        try:
-            cores_str = " | ".join([f"{int(p)}%" for p in core_usages])
-            tooltip = f"{num_cores} Cores: {cores_str}"
-            tooltip = tooltip[:127]
-            update_tray_tooltip(key, tooltip)
-        except Exception:
-            tooltip = f"CPU {percent}%"
-
-        #icons[key]["icon"].title = tooltip
-
-
-    def update_ram(percent):
-        if not selected_components['ram']:
+    def render_ram_icon(metric: dict | None) -> None:
+        if display_mode != "tray" or not metric:
             return
-        percent = round_to_nearest_five(percent)
-        image = create_bar_icon(percent, "RAM")
+        percent = float(metric.get("percent") or 0.0)
         key = "RAM_USAGE"
+        image = create_bar_icon(percent, "RAM")
         if key not in icons:
             icon = Icon(key, image, menu=menu)
             icons[key] = {"icon": icon, "label": "RAM"}
-            print(f"Created RAM icon")
             threading.Thread(target=icon.run, daemon=True).start()
         else:
             icons[key]["icon"].icon = image
+        tooltip = (
+            f"RAM {float(metric.get('used_gb') or 0.0):.0f} / "
+            f"{float(metric.get('total_gb') or 0.0):.0f} GB"
+        )
+        update_tray_tooltip(key, tooltip)
 
-        try:
-            mem = psutil.virtual_memory()
-            used_gb = round(mem.used / (1024 ** 3))
-            total_gb = round(mem.total / (1024 ** 3))
-            tooltip = f"RAM {used_gb} / {total_gb} GB"
-            update_tray_tooltip(key, tooltip)
-        except Exception:
-            tooltip = f"RAM: {percent}%"
-        #icons[key]["icon"].title = tooltip
+    def normalize_gpu(gpu: dict) -> tuple[str, dict]:
+        """Convert one provider reading into the shared GPU metric format."""
+        vendor = str(gpu.get("vendor", "")).lower()
+        vendor_prefix = "N" if vendor == "nvidia" else "A"
+        gpu_index = gpu.get("index", 0)
+        gpu_key = f"{vendor_prefix}{gpu_index}"
+        mem_used = gpu.get("memory_used_bytes")
+        mem_total = gpu.get("memory_total_bytes")
+        temp = gpu.get("temperature_c")
+        temp_limit = gpu.get("temperature_limit_c")
+        util = gpu.get("utilization_percent")
+        return gpu_key, {
+            "name": gpu.get("name") or f"GPU {gpu_key}",
+            "utilization_percent": float(util) if util is not None else None,
+            "memory_used_mb": float(mem_used) / 1024**2 if mem_used is not None else None,
+            "memory_total_mb": float(mem_total) / 1024**2 if mem_total is not None else None,
+            "temperature_c": float(temp) if temp is not None else None,
+            "temperature_limit_c": float(temp_limit) if temp_limit is not None else None,
+        }
 
-
-    gpu_info_list = hardware_info.get('gpu_info', [])
-    gpu_names = {i: gpu['name'] for i, gpu in enumerate(gpu_info_list)}
-
-
-    def update_gpu_sensor_data(gpu_idx, gpu_name, util, mem_used, mem_total, temp, max_temp):
-        """Unified GPU sensor updater for both NVIDIA and AMD."""
-        if not selected_components['gpu']:
+    def render_gpu_icons(gpus: dict[str, dict]) -> None:
+        if display_mode != "tray":
             return
 
-        gpu_key = str(gpu_idx)
-        # Consistent labels: GPU0, VR0, T0, etc.
-        label_temp = f"T{gpu_key}"
-        label_vram = f"VR{gpu_key}"
-        label_gpu = f"GPU{gpu_key}"
+        for gpu_key, metric in gpus.items():
+            gpu_name = metric.get("name") or f"GPU {gpu_key}"
 
-        # Icon registry keys
-        key_temp = f"GPU_{gpu_key}_TEMP"
-        key_vram = f"GPU_{gpu_key}_VRAM"
-        key_gpu = f"GPU_{gpu_key}_LOAD"
+            def update_metric(suffix: str, label: str, percent: float, tooltip: str) -> None:
+                key = f"GPU_{gpu_key}_{suffix}"
+                bounded = round_to_nearest_five(max(0.0, min(100.0, percent)))
+                image = create_bar_icon(bounded, label)
+                if key not in icons:
+                    icon = Icon(key, image, menu=menu)
+                    icons[key] = {"icon": icon, "label": label}
+                    threading.Thread(target=icon.run, daemon=True).start()
+                else:
+                    icons[key]["icon"].icon = image
+                update_tray_tooltip(key, tooltip[:127])
 
-        # === Temperatur ===
-        temp_rounded = round(temp)
-        clamped = max(30, min(temp, max_temp))
-        pct = round((clamped - 30) / (max_temp - 30) * 100) if max_temp > 30 else 0
-        image_temp = create_bar_icon(pct, label_temp)
+            temp = metric.get("temperature_c")
+            temp_limit = metric.get("temperature_limit_c") or 100.0
+            if temp is not None:
+                temp_percent = (
+                    (max(30.0, min(float(temp), float(temp_limit))) - 30.0)
+                    / (float(temp_limit) - 30.0) * 100.0
+                ) if float(temp_limit) > 30 else 0.0
+                update_metric(
+                    "TEMP", f"T{gpu_key}", temp_percent,
+                    f"{gpu_name}\nT{gpu_key}: {float(temp):.0f} °C / {float(temp_limit):.0f} °C",
+                )
 
-        if key_temp not in icons:
-            try:
-                icon = Icon(key_temp, image_temp, menu=menu)
-                icons[key_temp] = {"icon": icon, "label": label_temp}
-                print(f"Created GPU temp icon for {gpu_key}")
-                threading.Thread(target=icon.run, daemon=True).start()
-            except Exception as e:
-                print(f"Error creating GPU temp icon: {e}")
-        else:
-            icons[key_temp]["icon"].icon = image_temp
+            mem_used = metric.get("memory_used_mb")
+            mem_total = metric.get("memory_total_mb")
+            if mem_used is not None and mem_total is not None and mem_total > 0:
+                update_metric(
+                    "VRAM", f"VR{gpu_key}", float(mem_used) / float(mem_total) * 100.0,
+                    f"{gpu_name}\nVR{gpu_key}: {float(mem_used):.0f}/{float(mem_total):.0f} MB",
+                )
 
-        # Tooltip: Full GPU name + metric
-        tooltip_temp = f"{gpu_name}\n{label_temp}: {temp_rounded} °C / {max_temp} °C"
-        update_tray_tooltip(key_temp, tooltip_temp[:127])
-        time.sleep(0.01)
+            util = metric.get("utilization_percent")
+            if util is not None:
+                update_metric(
+                    "LOAD", f"GPU{gpu_key}", float(util),
+                    f"{gpu_name}\nGPU{gpu_key}: {float(util):.0f}%",
+                )
 
-        # === VRAM ===
-        vram_util = round_to_nearest_five(mem_used / mem_total * 100) if mem_total > 0 else 0
-        image_vram = create_bar_icon(vram_util, label_vram)
+    def setup_wmi():
+        """Initialize WMI/COM once on the unified worker thread."""
+        if not (selected_components["network"] or selected_components["drives"]):
+            return None, None, False
 
-        if key_vram not in icons:
-            try:
-                icon = Icon(key_vram, image_vram, menu=menu)
-                icons[key_vram] = {"icon": icon, "label": label_vram}
-                print(f"Created GPU VRAM icon for {gpu_key}")
-                threading.Thread(target=icon.run, daemon=True).start()
-            except Exception as e:
-                print(f"Error creating GPU VRAM icon: {e}")
-        else:
-            icons[key_vram]["icon"].icon = image_vram
+        import pythoncom
 
-        used_gb = round(mem_used / (1024**3))
-        total_gb = round(mem_total / (1024**3))
-        tooltip_vram = f"{gpu_name}\n{label_vram}: {used_gb}/{total_gb} GB"
-        update_tray_tooltip(key_vram, tooltip_vram[:127])
-        time.sleep(0.01)
-
-        # === Load ===
-        image_gpu = create_bar_icon(round(util), label_gpu)
-
-        if key_gpu not in icons:
-            try:
-                icon = Icon(key_gpu, image_gpu, menu=menu)
-                icons[key_gpu] = {"icon": icon, "label": label_gpu}
-                print(f"Created GPU load icon for {gpu_key}")
-                threading.Thread(target=icon.run, daemon=True).start()
-            except Exception as e:
-                print(f"Error creating GPU load icon: {e}")
-        else:
-            icons[key_gpu]["icon"].icon = image_gpu
-
-        tooltip_gpu = f"{gpu_name}\n{label_gpu}: {round(util)}%"
-        update_tray_tooltip(key_gpu, tooltip_gpu[:127])
-
-
-    def update_amd_gpu_sensor_data(gpu_idx: int, gpu_name: str, util: float, mem_used_mb: float, mem_total_mb: float, temp: float, max_temp: float) -> None:
-        """AMD-specific sensor updater. Explicitly handles MB-to-GB conversion."""
-        if not selected_components['gpu']:
-            return
-
-        gpu_key = str(gpu_idx)
-        label_temp = f"T{gpu_key}"
-        label_vram = f"VR{gpu_key}"
-        label_gpu = f"GPU{gpu_key}"
-
-        key_temp = f"GPU_{gpu_key}_TEMP"
-        key_vram = f"GPU_{gpu_key}_VRAM"
-        key_gpu = f"GPU_{gpu_key}_LOAD"
-
-        # === Temperatur ===
-        temp_rounded = round(temp)
-        clamped = max(30, min(temp, max_temp))
-        pct = round((clamped - 30) / (max_temp - 30) * 100) if max_temp > 30 else 0
-        image_temp = create_bar_icon(pct, label_temp)
-
-        if key_temp not in icons:
-            try:
-                icon = Icon(key_temp, image_temp, menu=menu)
-                icons[key_temp] = {"icon": icon, "label": label_temp}
-                print(f"[INFO] Created AMD GPU temp icon for {gpu_key}")
-                threading.Thread(target=icon.run, daemon=True).start()
-            except Exception as e:
-                print(f"[WARN] Error creating AMD GPU temp icon: {e}")
-        else:
-            icons[key_temp]["icon"].icon = image_temp
-
-        tooltip_temp = f"{gpu_name}\n{label_temp}: {temp_rounded} °C / {max_temp} °C"
-        update_tray_tooltip(key_temp, tooltip_temp[:127])
-        time.sleep(0.01)
-
-        # === VRAM ===
-        # LibreHardwareMonitor reports memory in MB. Convert to GB.
-        mem_used_gb = mem_used_mb / 1024.0
-        mem_total_gb = mem_total_mb / 1024.0
-        vram_util = round_to_nearest_five(mem_used_gb / mem_total_gb * 100) if mem_total_gb > 0 else 0
-        image_vram = create_bar_icon(vram_util, label_vram)
-
-        if key_vram not in icons:
-            try:
-                icon = Icon(key_vram, image_vram, menu=menu)
-                icons[key_vram] = {"icon": icon, "label": label_vram}
-                print(f"[INFO] Created AMD GPU VRAM icon for {gpu_key}")
-                threading.Thread(target=icon.run, daemon=True).start()
-            except Exception as e:
-                print(f"[WARN] Error creating AMD GPU VRAM icon: {e}")
-        else:
-            icons[key_vram]["icon"].icon = image_vram
-
-        used_gb = round(mem_used_gb)
-        total_gb = round(mem_total_gb)
-        tooltip_vram = f"{gpu_name}\n{label_vram}: {used_gb}/{total_gb} GB"
-        update_tray_tooltip(key_vram, tooltip_vram[:127])
-        time.sleep(0.01)
-
-        # === Load ===
-        image_gpu = create_bar_icon(round(util), label_gpu)
-
-        if key_gpu not in icons:
-            try:
-                icon = Icon(key_gpu, image_gpu, menu=menu)
-                icons[key_gpu] = {"icon": icon, "label": label_gpu}
-                print(f"[INFO] Created AMD GPU load icon for {gpu_key}")
-                threading.Thread(target=icon.run, daemon=True).start()
-            except Exception as e:
-                print(f"[WARN] Error creating AMD GPU load icon: {e}")
-        else:
-            icons[key_gpu]["icon"].icon = image_gpu
-
-        tooltip_gpu = f"{gpu_name}\n{label_gpu}: {round(util)}%"
-        update_tray_tooltip(key_gpu, tooltip_gpu[:127])
-
-
-
-    def gpu_monitor():
-        """NVIDIA monitoring loop with safe init & early exit."""
-        try:
-            pynvml.nvmlInit()
-        except pynvml.NVMLError as e:
-            print(f"[WARN] NVML not available. NVIDIA monitoring skipped.")
-            return
-        except Exception as e:
-            print(f"[WARN] NVML init failed: {e}")
-            return
-
-        nvidia_data = []
-        try:
-            for idx in range(pynvml.nvmlDeviceGetCount()):
-                handle = pynvml.nvmlDeviceGetHandleByIndex(idx)
-                try:
-                    max_temp = pynvml.nvmlDeviceGetTemperatureThreshold(handle, pynvml.NVML_TEMPERATURE_THRESHOLD_GPU_MAX)
-                except pynvml.NVMLError:
-                    max_temp = 90
-                nvidia_data.append((idx, handle, max_temp))
-        except pynvml.NVMLError as e:
-            print(f"[WARN] Failed to fetch NVIDIA GPU data: {e}")
-            pynvml.nvmlShutdown()
-            return
-
-        if not nvidia_data:
-            print("[INFO] NVIDIA monitoring skipped: No NVIDIA GPUs found.")
-            pynvml.nvmlShutdown()
-            return
-
-        try:
-            while not shutdown_event.is_set():
-                for idx, handle, max_temp in nvidia_data:
-                    try:
-                        util = pynvml.nvmlDeviceGetUtilizationRates(handle).gpu
-                        mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
-                        temp = pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
-                        gpu_name = gpu_names.get(idx, f"GPU {idx}")
-                        update_gpu_sensor_data(idx, gpu_name, util, mem.used, mem.total, temp, max_temp)
-                    except pynvml.NVMLError as e:
-                        print(f"[WARN] GPU{idx} sensor error: {e}")
-                    time.sleep(0.05)
-                time.sleep(0.4)
-        finally:
-            try:
-                pynvml.nvmlShutdown()
-            except Exception:
-                pass          
-
-
-
-    def amd_gpu_monitor():
-        """AMD monitoring loop with safe clr/DLL handling & early exit."""
-        hw = None  # Prevent UnboundLocalError in finally
-        try:
-            # ✅ DLL path is already resolved & CLR loaded in main.py
-            from LibreHardwareMonitor import Hardware as LHM_Hardware
-
-            hw = LHM_Hardware.Computer()
-            hw.IsGpuEnabled = True
-            hw.IsCpuEnabled = False
-            hw.IsMemoryEnabled = False
-            hw.IsMotherboardEnabled = False
-            hw.IsStorageEnabled = False
-            hw.IsNetworkEnabled = False
-            hw.IsControllerEnabled = False
-            hw.Open()
-
-            amd_hws = []
-            for hardware in hw.Hardware:
-                if "Amd" in hardware.HardwareType.ToString():
-                    idx = next((i for i, name in gpu_names.items() if name == hardware.Name), None)
-                    if idx is not None:
-                        amd_hws.append((idx, hardware))
-
-            if not amd_hws:
-                print("[INFO] AMD monitoring skipped: No AMD GPUs found.")
-                hw.Close()
-                return
-
-            while not shutdown_event.is_set():
-                for idx, hardware in amd_hws:
-                    hardware.Update()
-                    temp = None
-                    load = None
-                    mem_used = None
-                    mem_total = None
-                    
-                    for sensor in hardware.Sensors:
-                        s_name = sensor.Name.lower()
-                        s_type = sensor.SensorType.ToString()
-                        val = sensor.Value
-                        if s_type == "Temperature" and "core" in s_name:
-                            temp = val
-                        elif s_type == "Load" and ("core" in s_name or "gpu" in s_name):
-                            load = val
-                        elif "GPU Memory Used" in s_name:
-                            mem_used = val
-                        elif "GPU Memory Total" in s_name:
-                            mem_total = val
-
-                    if selected_components['gpu'] and temp is not None:
-                        update_amd_gpu_sensor_data(
-                            idx, gpu_names[idx],
-                            load or 0.0,
-                            mem_used or 0.0,
-                            mem_total or 0.0,
-                            temp or 0.0,
-                            100.0  # Fallback max_temp for AMD
-                        )
-                        time.sleep(0.01)
-                time.sleep(0.5)
-        except ImportError:
-            print("[WARN] pythonnet not installed. AMD monitoring skipped.")
-        except Exception as e:
-            print(f"[WARN] AMD monitoring failed: {e}")
-        finally:
-            if hw is not None:
-                try:
-                    hw.Close()
-                except Exception:
-                    pass
-
-
-
-
-
-    def cpu_monitor():
-        while not shutdown_event.is_set():
-            try:
-                update_cpu(psutil.cpu_percent(interval=None))
-            except Exception as e:
-                print(f"[ERROR] CPU Monitoring Fehler: {e}")
-            time.sleep(0.5)
-
-    def ram_monitor():
-        while not shutdown_event.is_set():
-            try:
-                mem = psutil.virtual_memory()
-                update_ram(mem.percent)
-            except Exception as e:
-                print(f"[ERROR] RAM Monitoring Fehler: {e}")
-            time.sleep(0.5)
-
-    def wmi_monitor(poll_interval=2):
-        # if polinterval change -> set MB/s and kb/s
         pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
-        c = wmi.WMI(namespace="root\\CIMV2")
-        prev_disk_counters = {}
-        prev_net_stats = {}
-        speeds = get_adapter_speeds()
-
-        active_adapters = get_active_network_adapters()
-        adapter_map = {active: find_best_match(active, list(speeds.keys())) for active in active_adapters}
-
         try:
-            next_time = time.perf_counter()
-            while not shutdown_event.is_set():
-            #while True:
-                try:
-
-                    # Drives
-                    perf_logical_disks = {
-                        disk.Name.upper(): disk
-                        for disk in c.Win32_PerfRawData_PerfDisk_LogicalDisk()
-                    }
-
-                    for dev, part in selected_components.get('drives', []):
-                        if not selected_components['drives']:
-                            continue
-
-                        perf_disk = perf_logical_disks.get(part)
-                        if not perf_disk:
-                            continue
-
-                        read_bytes = int(perf_disk.DiskReadBytesPerSec)
-                        write_bytes = int(perf_disk.DiskWriteBytesPerSec)
-                        prev_read, prev_write = prev_disk_counters.get(part, (0, 0))
-                        read_diff = max(0, read_bytes - prev_read)
-                        write_diff = max(0, write_bytes - prev_write)
-                        prev_disk_counters[part] = (read_bytes, write_bytes)
-
-                        mb_read = read_diff / 1024 / 1024 / 1
-                        mb_write = write_diff / 1024 / 1024 / 1
-
-                        key = f"{dev}_{part}"
-                        color = get_color(mb_read > 2.0, mb_write > 2.0, mb_read, mb_write)
-
-                        update_tray_color(key, color)
-                        update_tray_tooltip(key, f"{part} R {int(mb_read)} MB/s | W {int(mb_write)} MB/s")
-
-                    # Network
-                    
-                    perf_net_ifaces = c.Win32_PerfRawData_Tcpip_NetworkInterface()
-
-                    for iface in perf_net_ifaces:
-                        iface_name = getattr(iface, 'Name', None)
-                        if not iface_name:
-                            continue
-
-                        adapter_name = find_best_match(iface_name, list(adapter_map.keys()))
-                        if not adapter_name or not selected_components['network']:
-                            continue
-
-                        send_raw = int(iface.BytesSentPersec)
-                        recv_raw = int(iface.BytesReceivedPerSec)
-
-                        #print(f"Raw Network Data - Send: {send_raw}, Recv: {recv_raw}")
-
-                        prev_send, prev_recv = prev_net_stats.get(adapter_name, (0, 0))
-                        send_diff = max(0, send_raw - prev_send)
-                        recv_diff = max(0, recv_raw - prev_recv)
-
-                        #print(f"Network Diff Data - Send: {send_diff}, Recv: {recv_diff}")
-
-                        prev_net_stats[adapter_name] = (send_raw, recv_raw)
-
-                        # Convert bytes to KB
-                        send_kb = send_diff / 1024 / 1
-                        recv_kb = recv_diff / 1024 / 1
-
-                        #print(f"Converted Network Data - Send: {send_kb} KB/s, Recv: {recv_kb} KB/s")
-
-                        update_net_icons(adapter_name, send_kb, recv_kb, selected_components)
-
-                except Exception as e:
-                    print(f"[ERROR] Unified WMI Monitor: {e}")
-
-                next_time += poll_interval
-                time.sleep(max(0, next_time - time.perf_counter()))
-
-        finally:
+            connection = wmi.WMI(namespace="root\\CIMV2")
+            speeds = get_adapter_speeds() if selected_components["network"] else {}
+            active = get_active_network_adapters() if selected_components["network"] else []
+            adapter_map = {
+                name: find_best_match(name, list(speeds.keys())) for name in active
+            }
+            # Register network notification icons now, not on the first metric
+            # cycle. Otherwise their creation can race the delayed drive queue.
+            initialize_network_tray_icons(adapter_map.keys(), selected_components)
+            return pythoncom, connection, adapter_map
+        except Exception:
             pythoncom.CoUninitialize()
+            raise
 
+    def monitor_loop() -> None:
+        """Poll every selected backend on one common two-second cadence."""
+        pythoncom = None
+        wmi_connection = None
+        adapter_map = {}
+        wmi_ready = False
+        previous_disk: dict[str, tuple[int, int]] = {}
+        previous_network: dict[str, tuple[int, int]] = {}
+        previous_wmi_sample_at: float | None = None
 
-    # The timer is absolutely essential for determining the order in which the icons are created on the taskbar.
+        # Prime psutil's non-blocking CPU percentage baseline. No metric is
+        # published until the first complete, synchronized two-second cycle.
+        if selected_components["cpu"]:
+            try:
+                psutil.cpu_percent(interval=None, percpu=True)
+            except Exception as exc:
+                print(f"[WARN] CPU counter initialization failed: {exc}")
 
-    # ✅ Check availability flags BEFORE starting threads
-    nvidia_available = hardware_info.get('_nvidia_available', False)
-    amd_available = hardware_info.get('_amd_available', False)
+        if selected_components["network"] or selected_components["drives"]:
+            try:
+                pythoncom, wmi_connection, adapter_map = setup_wmi()
+                wmi_ready = True
+            except Exception as exc:
+                print(f"[WARN] WMI monitoring could not be initialized: {exc}")
 
-    if selected_components['cpu']:
-        start_monitor_thread(cpu_monitor)
-        time.sleep(0.3)
+        next_poll = time.monotonic() + MONITOR_POLL_INTERVAL_SECONDS
+        try:
+            while not shutdown_event.is_set():
+                # Wait until the common sampling boundary. This makes the first
+                # published cycle complete and keeps subsequent cycles aligned.
+                now = time.monotonic()
+                delay = max(0.0, next_poll - now)
+                if shutdown_event.wait(delay):
+                    break
+                if shutdown_event.is_set():
+                    break
 
-    if selected_components['ram']:
-        start_monitor_thread(ram_monitor)
-        time.sleep(0.3)
-        
-    if selected_components['gpu'] and nvidia_available:
-        start_monitor_thread(gpu_monitor)
-        time.sleep(0.3)
+                cycle_started = time.monotonic()
+                cycle: dict = {
+                    "cpu": None,
+                    "ram": None,
+                    "gpus": {},
+                    "network": {},
+                    "drives": {},
+                }
 
-    if selected_components['gpu'] and amd_available:
-        start_monitor_thread(amd_gpu_monitor)
-        time.sleep(0.3)
+                # CPU: one psutil call for all logical processors per cycle.
+                if selected_components["cpu"]:
+                    try:
+                        core_values = psutil.cpu_percent(interval=None, percpu=True)
+                        if not core_values:
+                            raise RuntimeError("No per-core CPU readings were returned")
+                        average = sum(core_values) / len(core_values)
+                        cycle["cpu"] = {
+                            "percent": float(round_to_nearest_five(average)),
+                            "core_percentages": [float(value) for value in core_values],
+                        }
+                    except Exception as exc:
+                        print(f"[WARN] CPU polling failed: {exc}")
 
-    if selected_components['network']:
-        start_monitor_thread(wmi_monitor)
-        time.sleep(2)
+                # RAM: read virtual memory once and reuse the same result.
+                if selected_components["ram"]:
+                    try:
+                        memory = psutil.virtual_memory()
+                        cycle["ram"] = {
+                            "percent": float(round_to_nearest_five(memory.percent)),
+                            "used_gb": float(memory.used / 1024**3),
+                            "total_gb": float(memory.total / 1024**3),
+                        }
+                    except Exception as exc:
+                        print(f"[WARN] RAM polling failed: {exc}")
 
-    # Start tray icons for drives based on user selection
-    if selected_components['drives']:
-        device_map = hardware_info.get('drive_map', {})
-        drive_selections = selected_components['drives']
-        time.sleep(0.3)
-        start_drive_icons(hardware_info, device_map, drive_selections)
+                # One provider call polls every detected NVIDIA and AMD GPU.
+                if selected_components["gpu"] and gpu_backend is not None:
+                    try:
+                        for gpu in gpu_backend.poll():
+                            gpu_key, metric = normalize_gpu(gpu)
+                            cycle["gpus"][gpu_key] = metric
+                    except Exception as exc:
+                        print(f"[WARN] Unified GPU monitor failed; other monitoring continues: {exc}")
 
+                # WMI is queried in this same cycle/thread for both drive and
+                # network counters. Rates use the actual sample duration.
+                if wmi_ready and wmi_connection is not None:
+                    try:
+                        elapsed = (
+                            max(0.001, cycle_started - previous_wmi_sample_at)
+                            if previous_wmi_sample_at is not None
+                            else MONITOR_POLL_INTERVAL_SECONDS
+                        )
 
-    print("All tray monitoring components started.")
+                        if selected_components["drives"]:
+                            try:
+                                perf_disks = {
+                                    str(disk.Name).upper(): disk
+                                    for disk in wmi_connection.Win32_PerfRawData_PerfDisk_LogicalDisk()
+                                }
+                                for device, partition in selected_components["drives"]:
+                                    disk = perf_disks.get(str(partition).upper())
+                                    if disk is None:
+                                        continue
+                                    read_raw = int(disk.DiskReadBytesPerSec)
+                                    write_raw = int(disk.DiskWriteBytesPerSec)
+                                    previous = previous_disk.get(partition)
+                                    if previous is None:
+                                        read_rate = write_rate = 0.0
+                                    else:
+                                        read_diff = max(0, read_raw - previous[0])
+                                        write_diff = max(0, write_raw - previous[1])
+                                        read_rate = read_diff / elapsed / 1024**2
+                                        write_rate = write_diff / elapsed / 1024**2
+                                    previous_disk[partition] = (read_raw, write_raw)
+                                    cycle["drives"][f"{device}|{partition}"] = {
+                                        "device": device,
+                                        "partition": partition,
+                                        "read_mb_s": float(read_rate),
+                                        "write_mb_s": float(write_rate),
+                                    }
+                            except Exception as exc:
+                                print(f"[WARN] Drive counter polling failed: {exc}")
 
+                        if selected_components["network"]:
+                            try:
+                                perf_interfaces = wmi_connection.Win32_PerfRawData_Tcpip_NetworkInterface()
+                                selected_adapter_names = list(adapter_map.keys())
+                                for interface in perf_interfaces:
+                                    interface_name = getattr(interface, "Name", None)
+                                    if not interface_name:
+                                        continue
+                                    adapter_name = find_best_match(interface_name, selected_adapter_names)
+                                    if not adapter_name:
+                                        continue
+                                    sent_raw = int(interface.BytesSentPersec)
+                                    received_raw = int(interface.BytesReceivedPersec)
+                                    previous = previous_network.get(adapter_name)
+                                    if previous is None:
+                                        send_rate = receive_rate = 0.0
+                                    else:
+                                        sent_diff = max(0, sent_raw - previous[0])
+                                        received_diff = max(0, received_raw - previous[1])
+                                        send_rate = sent_diff / elapsed / 1024
+                                        receive_rate = received_diff / elapsed / 1024
+                                    previous_network[adapter_name] = (sent_raw, received_raw)
+                                    cycle["network"][adapter_name] = {
+                                        "send_kb_s": float(send_rate),
+                                        "recv_kb_s": float(receive_rate),
+                                    }
+                            except Exception as exc:
+                                print(f"[WARN] Network counter polling failed: {exc}")
 
+                        previous_wmi_sample_at = cycle_started
+                    except Exception as exc:
+                        print(f"[WARN] WMI monitoring cycle failed: {exc}")
+
+                # Publish every metric group under one lock and one generation.
+                sampled_at = time.monotonic()
+                metrics_store.publish_snapshot(cycle, sampled_at=sampled_at)
+
+                # Tray UI is only a presentation layer. It consumes exactly
+                # the just-published cycle and never queries hardware itself.
+                if display_mode == "tray":
+                    for component_name, render in (
+                        ("CPU", lambda: render_cpu_icon(cycle["cpu"])),
+                        ("RAM", lambda: render_ram_icon(cycle["ram"])),
+                        ("GPU", lambda: render_gpu_icons(cycle["gpus"])),
+                    ):
+                        try:
+                            render()
+                        except Exception as exc:
+                            print(f"[WARN] {component_name} tray rendering failed: {exc}")
+
+                    for device, partition in selected_components["drives"]:
+                        try:
+                            key = f"{device}_{partition}"
+                            metric = cycle["drives"].get(f"{device}|{partition}", {})
+                            read_rate = float(metric.get("read_mb_s") or 0.0)
+                            write_rate = float(metric.get("write_mb_s") or 0.0)
+                            color = get_color(read_rate > 2.0, write_rate > 2.0, read_rate, write_rate)
+                            update_tray_color(key, color)
+                            update_tray_tooltip(
+                                key,
+                                f"{partition} R {read_rate:.1f} MB/s | W {write_rate:.1f} MB/s",
+                            )
+                        except Exception as exc:
+                            print(f"[WARN] Drive tray rendering failed for {partition}: {exc}")
+
+                    for adapter_name, metric in cycle["network"].items():
+                        try:
+                            update_net_icons(
+                                adapter_name,
+                                metric["send_kb_s"],
+                                metric["recv_kb_s"],
+                                selected_components,
+                                publish_metrics=False,
+                            )
+                        except Exception as exc:
+                            print(f"[WARN] Network tray rendering failed for {adapter_name}: {exc}")
+
+                    # The complete first non-drive tray pass is now done. The
+                    # drive queue starts its 2-second grace period from here.
+                    non_drive_icons_ready.set()
+
+                # Advance on a fixed two-second cadence. If a slow backend
+                # overruns, skip missed ticks instead of immediately polling again.
+                next_poll += MONITOR_POLL_INTERVAL_SECONDS
+                now = time.monotonic()
+                while next_poll <= now:
+                    next_poll += MONITOR_POLL_INTERVAL_SECONDS
+        finally:
+            # Never leave the drive loader waiting if the monitor worker exits
+            # unexpectedly. It still observes shutdown_event before creation.
+            non_drive_icons_ready.set()
+            if pythoncom is not None:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception as exc:
+                    print(f"[WARN] COM cleanup failed: {exc}")
+
+    # Create drive icons once before the polling worker starts. Their colors
+    # are updated from the same synchronized cycle as the other tray metrics.
+    if display_mode == "tray" and selected_components["drives"]:
+        start_drive_icons(
+            hardware_info,
+            hardware_info.get("drive_map", {}),
+            selected_components["drives"],
+            non_drive_ready_event=non_drive_icons_ready,
+        )
+
+    start_monitor_thread(monitor_loop)
+    print(f"All monitoring components started ({display_mode} mode).")

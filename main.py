@@ -1,167 +1,219 @@
-# main.py
-import wx
+"""Application entry point for SmartTaskMonitor."""
+from __future__ import annotations
+
+import os
+import queue
 import sys
 import threading
-import queue
 import time
-import os
+
+from config_store import get_config_path, load_config, save_config
 from gui import MainFrame
-from tray import start_tray_monitoring, shutdown_requested
 from hardware import detect_hardware
-import pythoncom
-import clr
+from overlay import OverlayWindow
+from tray import (
+    _on_quit,
+    _on_restart,
+    shutdown_event,
+    shutdown_requested,
+    start_tray_monitoring,
+)
+from metrics_store import metrics_store
 
 
-DLL_NAME = "LibreHardwareMonitorLib.dll"
-
-def get_dll_path() -> str:
-    """Resolves DLL path: checks next to executable first, then falls back to bundled _MEIPASS."""
-    if getattr(sys, 'frozen', False):
-        base_dir = os.path.dirname(os.path.abspath(sys.executable))
-    else:
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-
-    external_path = os.path.join(base_dir, DLL_NAME)
-    if os.path.exists(external_path):
-        print(f"[INFO] Using external DLL: {external_path}")
-        return external_path
-
-    if hasattr(sys, '_MEIPASS'):
-        bundled_path = os.path.join(sys._MEIPASS, DLL_NAME)
-        if os.path.exists(bundled_path):
-            print(f"[INFO] Using bundled DLL: {bundled_path}")
-            return bundled_path
-
-    raise FileNotFoundError(f"{DLL_NAME} not found next to executable or in bundled resources.")
-
-
-def init_clr_and_com(dll_path: str) -> None:
-    """Initialize COM and .NET runtime exactly once on the main thread."""
-    pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
-    try:
-        clr.AddReference(dll_path)
-        print("[INFO] CLR & COM initialized successfully.")
-    except Exception as e:
-        print(f"[ERROR] Failed to initialize CLR/COM: {e}")
-        sys.exit(1)
-
-
-# Prozesspriorität direkt beim Start setzen
 if sys.platform == "win32":
     import psutil
     try:
-        p = psutil.Process(os.getpid())
-        p.nice(psutil.IDLE_PRIORITY_CLASS)
-    except Exception as e:
-        print(f"[WARN] Konnte Prozesspriorität nicht setzen: {e}")
+        psutil.Process(os.getpid()).nice(psutil.IDLE_PRIORITY_CLASS)
+    except Exception as exc:
+        print(f"[WARN] Could not set process priority: {exc}")
 
 
-def start_gui_and_get_selection(hardware_info, result_queue):
-    class App(wx.App):
-        def OnInit(self):
-            self.frame = MainFrame(None, hardware_info=hardware_info, result_queue=result_queue)
-            self.frame.Show()
-            return True
-
-    app = App(False)
-    app.MainLoop()
-
-
-def save_exe_dir_to_meipass():
+def save_exe_dir_to_meipass() -> None:
+    """Persist the executable/script path for the existing tray Restart action."""
     try:
-        # Ermittlung des MEIPASS-Pfads (nur wenn als .exe via PyInstaller gestartet)
-        if hasattr(sys, '_MEIPASS'):
-            meipass_dir = sys._MEIPASS
-        else:
-            print("[WARN] Kein MEIPASS gefunden (nicht als EXE gestartet). Überspringe Speichern.")
+        if not hasattr(sys, "_MEIPASS"):
             return
-
-        # Pfad zur laufenden .exe
-        if getattr(sys, 'frozen', False):
-            #exe_dir = os.path.dirname(sys.executable)
-            exe_path = sys.executable  # <- vollständiger Pfad zur exe inkl. Dateiname
-        else:
-            #exe_dir = os.path.dirname(os.path.abspath(__file__))
-            exe_path = os.path.abspath(__file__)  # <- vollständiger Pfad zur .py Datei
-
-        # Zieldatei im MEIPASS-Verzeichnis
-        output_file = os.path.join(meipass_dir, "startdir.txt")
-
-        with open(output_file, "w", encoding="utf-8") as f:
-            #f.write(f"Startverzeichnis: {exe_dir}\n")
-            f.write(f"{exe_path}\n")
-
-        print(f"[INFO] Startverzeichnis und Startdatei gespeichert in MEIPASS: {output_file}")
-    except Exception as e:
-        print(f"[ERROR] Fehler beim Schreiben der startdir.txt: {e}")
+        executable_path = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
+        output_file = os.path.join(sys._MEIPASS, "startdir.txt")
+        with open(output_file, "w", encoding="utf-8") as file:
+            file.write(f"{executable_path}\n")
+        print(f"[INFO] Restart path saved: {output_file}")
+    except Exception as exc:
+        print(f"[ERROR] Could not save restart path: {exc}")
 
 
-if __name__ == "__main__":
+def _has_monitoring_selection(selection: dict) -> bool:
+    return any((
+        selection.get("cpu"),
+        selection.get("ram"),
+        selection.get("gpu"),
+        selection.get("network"),
+        bool(selection.get("drives")),
+    ))
+
+
+def main() -> int:
+    """Run selection and monitoring under one main-thread Tk event loop."""
+    hardware_info = None
+    app = None
+    tray_thread = None
+    overlay_window = None
+
     try:
         time.sleep(0.1)
         save_exe_dir_to_meipass()
-        
-        dll_path = get_dll_path()
-        init_clr_and_com(dll_path)
+        print("[DEBUG] Starting hardware detection...")
+        hardware_info = detect_hardware()
+        print("[DEBUG] Hardware detection finished.")
 
-        print("[DEBUG] Starte hardware.py...")
-        # ✅ Pass dll_path to hardware module
-        hardware_info = detect_hardware(dll_path)
-        print("[DEBUG] hardware.py exit...")
+        # The events are process-global. Reset them before starting a fresh run.
+        shutdown_event.clear()
+        shutdown_requested.clear()
 
-        result_queue = queue.Queue()
-        start_gui_and_get_selection(hardware_info, result_queue)
-        print("[INFO] GUI beendet.")
+        result_queue: queue.Queue = queue.Queue()
+        config_path = get_config_path()
+        saved_config = load_config(config_path)
+        app = MainFrame(
+            hardware_info=hardware_info,
+            result_queue=result_queue,
+            saved_config=saved_config,
+        )
+        state = {"selection_received": False}
 
-        try:
-            selected_components = result_queue.get(timeout=11)
-            tray_should_start = any([
-                selected_components.get('cpu'),
-                selected_components.get('ram'),
-                selected_components.get('gpu'),
-                selected_components.get('network'),
-                bool(selected_components.get('drives'))
-            ])
-        except queue.Empty:
-            print("[WARN] Keine Rückgabe durch GUI. Traymonitor wird nicht gestartet.")
-            tray_should_start = False
+        def start_monitoring(selected_components: dict, display_mode: str) -> None:
+            """Start polling workers; their return does not end the app session."""
+            nonlocal tray_thread
 
-        if tray_should_start:
-            print("[INFO] Auswahl empfangen:", selected_components)
-            time.sleep(1)
+            def run_monitor_setup() -> None:
+                try:
+                    start_tray_monitoring(
+                        hardware_info, selected_components, display_mode=display_mode
+                    )
+                except Exception as exc:
+                    print(f"[ERROR] Monitoring startup failed: {exc}", file=sys.stderr)
+                    shutdown_requested.set()
 
-            # ✅ Pass dll_path to tray module
             tray_thread = threading.Thread(
-                target=start_tray_monitoring,
-                args=(hardware_info, selected_components, dll_path),
-                daemon=False
+                target=run_monitor_setup, name="monitor-setup", daemon=False
             )
             tray_thread.start()
 
-            while not shutdown_requested.wait(timeout=0.1):
-                pass
-
-            print("[INFO] Tray-Exit wurde erkannt – beende main.py.")
-            if tray_thread.is_alive():
-                tray_thread.join(timeout=3.0)
-
-            pythoncom.CoUninitialize()
+        def persist_overlay_position(position: dict[str, int]) -> None:
+            """Persist the last manually positioned overlay location."""
             try:
-                import clr
-                clr.Cleanup()
-            except Exception:
-                pass
+                latest_config = load_config(config_path) or {}
+                save_config(
+                    {"display_mode": "overlay", "overlay_position": position},
+                    config_path,
+                    latest_config,
+                )
+            except Exception as exc:
+                print(f"[WARN] Could not save overlay position: {exc}")
 
-            time.sleep(0.5)
-            os._exit(0)  # ✅ Cleaner for IDE execution
+        def run_overlay_action(callback) -> None:
+            """Keep potentially blocking shutdown/join work off the Tk thread."""
+            threading.Thread(target=callback, name="overlay-action", daemon=True).start()
 
-        else:
-            print("[INFO] Programm wird beendet, da keine Auswahl getroffen wurde.")
-            os._exit(0)
+        def poll_lifecycle() -> None:
+            """Poll queues/events using Tk's main-thread event loop only."""
+            nonlocal overlay_window
+            if shutdown_requested.is_set():
+                if overlay_window is not None:
+                    persist_overlay_position(overlay_window.get_position())
+                    overlay_window.destroy()
+                    overlay_window = None
+                app.destroy()
+                return
+
+            if not state["selection_received"]:
+                try:
+                    selected_components = result_queue.get_nowait()
+                except queue.Empty:
+                    app.after(100, poll_lifecycle)
+                    return
+
+                state["selection_received"] = True
+                display_mode = selected_components.pop("_display_mode", "tray")
+                if display_mode not in {"tray", "overlay"}:
+                    display_mode = "tray"
+                should_persist = selected_components.pop("_persist_config", True)
+                settings_snapshot = selected_components.pop("_settings_snapshot", None)
+                if should_persist and isinstance(settings_snapshot, dict):
+                    try:
+                        save_config(settings_snapshot, config_path, saved_config)
+                    except Exception as exc:
+                        print(f"[WARN] Could not save selection config: {exc}")
+
+                if not _has_monitoring_selection(selected_components):
+                    app.destroy()
+                    return
+
+                if display_mode == "overlay":
+                    try:
+                        overlay_window = OverlayWindow(
+                            app,
+                            hardware_info,
+                            selected_components,
+                            metrics_store,
+                            position=(settings_snapshot or {}).get("overlay_position"),
+                            transparency_percent=(settings_snapshot or {}).get(
+                                "overlay_transparency_percent", 30
+                            ),
+                            on_exit=lambda: run_overlay_action(_on_quit),
+                            on_restart=lambda: run_overlay_action(_on_restart),
+                            on_position_change=persist_overlay_position,
+                        )
+                    except Exception as exc:
+                        print(f"[ERROR] Could not create monitoring overlay: {exc}", file=sys.stderr)
+                        shutdown_requested.set()
+                        app.after(100, poll_lifecycle)
+                        return
+
+                start_monitoring(selected_components, display_mode)
+
+            # Do NOT use tray_thread.is_alive() as the application lifetime
+            # condition. start_tray_monitoring() returns after creating the
+            # long-running monitor/icon threads. Exit/Restart sets the event.
+            app.after(100, poll_lifecycle)
+
+        app.after(100, poll_lifecycle)
+        app.mainloop()
+        print("[INFO] Tk application closed.")
+
+        if tray_thread and tray_thread.is_alive():
+            tray_thread.join(timeout=3.0)
+        return 0
 
     except KeyboardInterrupt:
-        print("[INFO] Manuell beendet.")
-        os._exit(0)
-    except Exception as e:
-        print(f"[ERROR] Unerwarteter Fehler: {e}", file=sys.stderr)
-        os._exit(1)
+        print("[INFO] Manually interrupted.")
+        return 0
+    except Exception as exc:
+        print(f"[ERROR] Unexpected error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        # Keep all Tk interpreter teardown on the thread that created the root.
+        if overlay_window is not None:
+            try:
+                overlay_window.destroy()
+            except Exception as exc:
+                print(f"[WARN] Overlay cleanup failed: {exc}")
+
+        if app is not None and not getattr(app, "_destroying", False):
+            try:
+                app.destroy()
+            except Exception as exc:
+                print(f"[WARN] Tk cleanup failed: {exc}")
+
+        # GPU backend shutdown is centralized here instead of being called by
+        # the tray callback as well, so NVML is not shut down twice.
+        backend = hardware_info.get("_gpu_backend") if hardware_info else None
+        if backend:
+            try:
+                backend.shutdown()
+            except Exception as exc:
+                print(f"[WARN] GPU backend shutdown failed: {exc}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
