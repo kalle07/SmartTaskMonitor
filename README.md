@@ -1,12 +1,11 @@
 # SmartTaskMonitor
 <b>Small Tray-Icons for Task-Bar next to your clock: Drives, CPU, GPU, Network</b><br>
-=> AMD need admin rights (If necessary, right-click on DLL, select ‘Properties’, then ‘Attributes’, and tick ‘Allow DLL’)<br>
-- You can try keeping the external DLL, renaming it or deleting it; the internal DLL would then be used.<br>
+selfrunning no install!
 <br>
 => only Windows! (Nvidia and AMD GPU)<br><br>
 
-exe file on huggingface or right side -> "releases" you need DLL for AMD:<br>
-https://huggingface.co/kalle07/SmartTaskMonitor
+exe downlaod -> "releases"<br>
+or <br>
 
 * Read / Write - Detection on your Hard Drives(Partitions)<br>
 * CPU - Usage<br>
@@ -15,7 +14,7 @@ https://huggingface.co/kalle07/SmartTaskMonitor
 * VRAM - Usage<br>
 * GPU Temperature<br>
 * Network - download/upload<br>
--> Update once per second<br>
+-> Update once per 2 second<br>
 -> hover over<br>
 -> right click - Exit or Restart<br><br>
 
@@ -29,12 +28,18 @@ At start you can choose:<br>
 
 <br>
 <br>
-SmartTaskTool is a Windows-only utility designed to monitor various hardware parameters on your system. It tracks disk read/write activity, CPU usage, RAM usage, and GPU information, including VRAM usage and GPU temperature. The tool also monitors network activity (download/upload rates) across all connected network adapters. The software updates its metrics once per second and displays them in the system tray with icons that indicate the status of your hardware (e.g., color-coded for disk activity).
+SmartTaskMonitor is a Windows-only utility designed to monitor various hardware parameters on your system. It tracks disk read/write activity, CPU usage, RAM usage, and GPU information, including VRAM usage and GPU temperature. The tool also monitors network activity (download/upload rates) across all connected network adapters. The software updates its metrics once per second and displays them in the system tray with icons that indicate the status of your hardware (e.g., color-coded for disk activity).
 <br><br>
 
-Python (4 files, start main) or exe.
-I use psutil, wmi and pynvml.
-Iam not a coder so its a co-work of Ai and my brain ;)
+Start Exe or via python
+```
+*folder of your choice*
+py -3.11 -m venv .venv
+.venv\Scripts\activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python main.py
+```
 
 GPU should be work with multi GPUs if nvidia or AMD which uses dll from librehardware. 
 Network should be work with all active network adapters (in tray-icon no name, but with mouse hover over you will see).
