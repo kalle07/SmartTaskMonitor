@@ -1,0 +1,6 @@
+# Smart Monitor runtime dependencies (Windows only)
+psutil
+WMI
+pywin32
+pystray
+Pillow
