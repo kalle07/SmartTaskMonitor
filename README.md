@@ -20,10 +20,13 @@ https://huggingface.co/kalle07/SmartTaskMonitor
 -> right click - Exit or Restart<br><br>
 
 enlarged Icons look like this: (depending on hard drives/partitions, Network, GPU)<br>
+<img width="283" height="263" alt="grafik" src="https://github.com/user-attachments/assets/08e5e87d-8a2c-4f84-880c-eaffb3765796" />
+or
 <img width="720" height="224" alt="grafik" src="https://github.com/user-attachments/assets/77123810-4938-452a-a4cf-7a6ba2eabcc2" />
 <br><br>
 At start you can choose:<br>
-<img width="481" height="569" alt="grafik" src="https://github.com/user-attachments/assets/2e35330b-75a3-4070-a4c2-10a11db5585d" />
+<img width="622" height="661" alt="grafik" src="https://github.com/user-attachments/assets/bb7a0a9d-45d3-4cc5-b99f-1750ad4a8e98" />
+
 <br>
 <br>
 SmartTaskTool is a Windows-only utility designed to monitor various hardware parameters on your system. It tracks disk read/write activity, CPU usage, RAM usage, and GPU information, including VRAM usage and GPU temperature. The tool also monitors network activity (download/upload rates) across all connected network adapters. The software updates its metrics once per second and displays them in the system tray with icons that indicate the status of your hardware (e.g., color-coded for disk activity).
