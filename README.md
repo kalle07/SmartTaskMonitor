@@ -41,7 +41,7 @@ python -m pip install -r requirements.txt
 python main.py
 ```
 
-GPU should be work with multi GPUs if nvidia or AMD which uses dll from librehardware. 
+GPU should be work with multi GPUs if Nvidia or AMD. 
 Network should be work with all active network adapters (in tray-icon no name, but with mouse hover over you will see).
 On start you will see a GUI, you have 10 secons to choose hardware.
 <br>
