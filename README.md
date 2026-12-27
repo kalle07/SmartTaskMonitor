@@ -5,7 +5,7 @@ selfrunning no install!
 => only Windows! (Nvidia and AMD GPU)<br><br>
 
 exe downlaod -> "releases"<br>
-or <br>
+https://github.com/kalle07/SmartTaskMonitor/releases/download/_v1/SmartTaskMonitor.exe<br>
 
 * Read / Write - Detection on your Hard Drives(Partitions)<br>
 * CPU - Usage<br>
