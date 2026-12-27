@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import psutil
-import wmi
 
 from gpu_monitor import discover_gpus
+from wmi_access import exec_query, wmi_session
 
 
 def safe_call(func, name):
@@ -17,16 +17,22 @@ def safe_call(func, name):
 
 def get_physical_drives_with_partitions_and_labels():
     """Return physical disks mapped to their logical drive letters and labels."""
-    connection = wmi.WMI()
     drive_map = {}
-    for disk in connection.Win32_DiskDrive():
-        disk_id = disk.DeviceID.split("\\")[-1].upper()
-        drive_map.setdefault(disk_id, [])
-        for partition in disk.associators("Win32_DiskDriveToDiskPartition"):
-            for logical_disk in partition.associators("Win32_LogicalDiskToPartition"):
-                letter = logical_disk.DeviceID.upper().strip()
-                if not any(item["letter"] == letter for item in drive_map[disk_id]):
-                    drive_map[disk_id].append({"letter": letter, "label": logical_disk.VolumeName or "Kein Name"})
+    with wmi_session() as connection:
+        disks = exec_query(connection, "SELECT DeviceID FROM Win32_DiskDrive")
+        for disk in disks:
+            disk_id = str(disk.DeviceID).split("\\")[-1].upper()
+            drive_map.setdefault(disk_id, [])
+            partitions = disk.Associators_("Win32_DiskDriveToDiskPartition")
+            for partition in partitions:
+                logical_disks = partition.Associators_("Win32_LogicalDiskToPartition")
+                for logical_disk in logical_disks:
+                    letter = str(logical_disk.DeviceID).upper().strip()
+                    if not any(item["letter"] == letter for item in drive_map[disk_id]):
+                        drive_map[disk_id].append({
+                            "letter": letter,
+                            "label": getattr(logical_disk, "VolumeName", None) or "Kein Name",
+                        })
     print("[DEBUG] Drive Info:", drive_map)
     return drive_map
 
@@ -48,9 +54,16 @@ def get_ram_info():
 
 
 def get_network_adapters():
-    connection = wmi.WMI()
-    adapters = [nic.Description for nic in connection.Win32_NetworkAdapterConfiguration(IPEnabled=True)
-                if getattr(nic, "Description", None)]
+    query = (
+        "SELECT Description FROM Win32_NetworkAdapterConfiguration "
+        "WHERE IPEnabled = TRUE"
+    )
+    with wmi_session() as connection:
+        adapters = [
+            str(nic.Description)
+            for nic in exec_query(connection, query)
+            if getattr(nic, "Description", None)
+        ]
     print("[DEBUG] Network Adapters:", adapters)
     return adapters
 

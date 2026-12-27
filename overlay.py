@@ -9,6 +9,8 @@ from display_styles import (
     drive_color_hex,
     drive_text_color,
     get_drive_activity_color,
+    gpu_key,
+    gpu_temperature_available,
 )
 from metrics_store import MetricsStore
 
@@ -68,12 +70,54 @@ def opacity_from_transparency(value: Any) -> float:
 
 def gpu_indicator_labels(vendor: Any, gpu_index: Any, display_index: int) -> tuple[str, str, str]:
     """Return concise, unambiguous labels for GPU load, VRAM and temperature."""
-    vendor_name = "nvidia" if str(vendor).lower() == "nvidia" else "amd"
+    vendor_name = str(vendor).lower()
     return (
         f"{vendor_name}{gpu_index}",
         f"Vram{display_index}",
         f"Temp{display_index}",
     )
+
+
+def cpu_metric_tooltip(metric: dict[str, Any] | None) -> str:
+    """Show every logical-processor reading, matching the tray CPU tooltip."""
+    core_values = (metric or {}).get("core_percentages") or []
+    if not core_values:
+        return "CPU core readings unavailable"
+    values = " | ".join(f"{float(value):.0f}%" for value in core_values)
+    return f"{len(core_values)} Cores: {values}"
+
+
+def gpu_metric_tooltip(metric: dict[str, Any], field: str) -> str:
+    """Describe a GPU tile and identify the provider used for that metric."""
+    source_key = {
+        "load": "utilization",
+        "vram": "memory",
+        "temp": "temperature",
+    }.get(field)
+    sources = metric.get("metric_sources") or {}
+    source = sources.get(source_key) if source_key else None
+    if not source:
+        source = metric.get("backend", "unknown")
+
+    name = metric.get("name") or "GPU"
+    if field == "load":
+        value = metric.get("utilization_percent")
+        reading = f"GPU load: {value:.1f}%" if value is not None else "GPU load: unavailable"
+    elif field == "vram":
+        used = metric.get("memory_used_mb")
+        total = metric.get("memory_total_mb")
+        memory_name = "Shared memory" if metric.get("memory_kind") == "shared" else "VRAM"
+        if used is not None and total is not None:
+            reading = f"{memory_name}: {used:.0f} / {total:.0f} MB"
+        else:
+            reading = f"{memory_name}: unavailable"
+    elif field == "temp":
+        value = metric.get("temperature_c")
+        reading = f"Temperature: {value:.1f} °C" if value is not None else "Temperature: unavailable"
+    else:
+        reading = "GPU metric unavailable"
+
+    return f"{name}\n{reading}\nSource: {source}"
 
 
 def _gradient_color(percent: float) -> str:
@@ -108,10 +152,79 @@ class IndicatorTile:
             takefocus=0,
         )
         self.canvas.grid_propagate(False)
+        self._tooltip_text = ""
+        self._tooltip_window: tk.Toplevel | None = None
+        self._tooltip_after_id: str | None = None
+        self.canvas.bind("<Enter>", self._schedule_tooltip)
+        self.canvas.bind("<Leave>", self._hide_tooltip)
         if drive:
             self.draw_drive("--", 0.0, 0.0)
         else:
             self.draw("--", None)
+
+    def set_tooltip(self, text: str) -> None:
+        """Set the per-indicator detail displayed on hover."""
+        self._tooltip_text = str(text or "")
+        if self._tooltip_window is not None:
+            for child in self._tooltip_window.winfo_children():
+                if isinstance(child, tk.Label):
+                    child.configure(text=self._tooltip_text)
+
+    def _schedule_tooltip(self, event: tk.Event) -> None:
+        self._hide_tooltip()
+        if not self._tooltip_text:
+            return
+        x_root, y_root = event.x_root + 12, event.y_root + 14
+        self._tooltip_after_id = self.canvas.after(
+            350, lambda: self._show_tooltip(x_root, y_root)
+        )
+
+    def _show_tooltip(self, x_root: int, y_root: int) -> None:
+        self._tooltip_after_id = None
+        if not self._tooltip_text or not self.canvas.winfo_exists():
+            return
+        try:
+            popup = tk.Toplevel(self.canvas)
+            popup.wm_overrideredirect(True)
+            popup.attributes("-topmost", True)
+            label = tk.Label(
+                popup,
+                text=self._tooltip_text,
+                justify="left",
+                anchor="w",
+                bg="#10151e",
+                fg="#edf1f7",
+                font=("Segoe UI", 8),
+                padx=8,
+                pady=5,
+                relief="solid",
+                bd=1,
+                wraplength=340,
+            )
+            label.pack()
+            popup.update_idletasks()
+            screen_width = popup.winfo_screenwidth()
+            screen_height = popup.winfo_screenheight()
+            x = min(max(0, x_root), max(0, screen_width - popup.winfo_width()))
+            y = min(max(0, y_root), max(0, screen_height - popup.winfo_height()))
+            popup.geometry(f"+{x}+{y}")
+            self._tooltip_window = popup
+        except tk.TclError:
+            self._tooltip_window = None
+
+    def _hide_tooltip(self, _event: tk.Event | None = None) -> None:
+        if self._tooltip_after_id is not None:
+            try:
+                self.canvas.after_cancel(self._tooltip_after_id)
+            except tk.TclError:
+                pass
+            self._tooltip_after_id = None
+        if self._tooltip_window is not None:
+            try:
+                self._tooltip_window.destroy()
+            except tk.TclError:
+                pass
+            self._tooltip_window = None
 
     def draw(
         self,
@@ -218,11 +331,13 @@ class OverlayWindow:
         self.on_position_change = on_position_change or (lambda _position: None)
         self.transparency_percent = clamp_transparency_percent(transparency_percent)
         self._drag_offset: tuple[int, int] | None = None
+        self._drag_moved = False
         self._resize_origin: tuple[int, int] | None = None
         self._closed = False
         self._collapsed = False
         self._tiles: dict[tuple[str, str, str], IndicatorTile] = {}
         self._tile_order: list[tuple[str, str, str]] = []
+        self._gpu_temp_labels: dict[str, str] = {}
         self._columns = 1
         self._position_after_id: str | None = None
         self._refresh_after_id: str | None = None
@@ -287,14 +402,14 @@ class OverlayWindow:
         self.resize_grip.bind("<B1-Motion>", self._resize)
         self.resize_grip.bind("<ButtonRelease-1>", self._end_resize)
 
-        # Drag from the title area; buttons remain clickable.
-        for widget in (self.header, self.title_label):
-            widget.bind("<ButtonPress-1>", self._start_drag)
-            widget.bind("<B1-Motion>", self._drag)
-            widget.bind("<ButtonRelease-1>", self._end_drag)
-            widget.bind("<Button-3>", self._show_context_menu)
+        # Any passive part of the overlay can start a drag.  Motion/release
+        # are bound at toplevel scope so dragging continues when the pointer
+        # crosses another child widget. Buttons and the resize grip are excluded.
+        self._bind_drag_area(self.outer)
+        self.window.bind("<B1-Motion>", self._drag, add="+")
+        self.window.bind("<ButtonRelease-1>", self._end_drag, add="+")
         self.title_label.bind(
-            "<Double-Button-1>", lambda _event: self.toggle_collapsed()
+            "<Double-Button-1>", lambda _event: self.toggle_collapsed(), add="+"
         )
 
         self.context_menu = Menu(self.window, tearoff=False)
@@ -323,19 +438,24 @@ class OverlayWindow:
         if selected_components.get("ram"):
             specs.append(("ram", "ram", "percent", "RAM"))
 
+        if not hasattr(self, "_gpu_temp_labels"):
+            self._gpu_temp_labels = {}
+
         if selected_components.get("gpu"):
-            for display_index, gpu in enumerate(hardware_info.get("gpu_info", [])):
+            devices = selected_components.get("gpu_info", hardware_info.get("gpu_info", []))
+            for display_index, gpu in enumerate(devices):
                 vendor = str(gpu.get("vendor", "")).lower()
-                vendor_prefix = "N" if vendor == "nvidia" else "A"
                 gpu_index = gpu.get("index", display_index)
-                gpu_key = f"{vendor_prefix}{gpu_index}"
+                key = gpu_key(vendor, gpu_index)
                 load_label, vram_label, temp_label = gpu_indicator_labels(
                     vendor, gpu_index, display_index
                 )
+                if gpu.get("memory_kind") == "shared":
+                    vram_label = f"Shr{display_index}"
+                self._gpu_temp_labels[key] = temp_label
                 specs.extend((
-                    ("gpus", gpu_key, "load", load_label),
-                    ("gpus", gpu_key, "vram", vram_label),
-                    ("gpus", gpu_key, "temp", temp_label),
+                    ("gpus", key, "load", load_label),
+                    ("gpus", key, "vram", vram_label),
                 ))
 
         if selected_components.get("network"):
@@ -373,6 +493,7 @@ class OverlayWindow:
         if not self._tile_order:
             return
         self._columns = max(1, min(int(columns), len(self._tile_order)))
+        self._sync_header_title_visibility()
         for index, key in enumerate(self._tile_order):
             tile = self._tiles[key]
             tile.canvas.grid_configure(
@@ -388,6 +509,22 @@ class OverlayWindow:
             width = self.window.winfo_reqwidth()
             height = self.window.winfo_reqheight()
             self.window.geometry(f"{width}x{height}{self._position_spec(x, y)}")
+
+    def _sync_header_title_visibility(self) -> None:
+        """Hide the app name in single-column mode so it cannot widen the overlay."""
+        title = getattr(self, "title_label", None)
+        collapse_button = getattr(self, "collapse_button", None)
+        if title is None or collapse_button is None:
+            return
+
+        visible = title.winfo_manager() == "pack"
+        should_show = self._columns > 1
+        if should_show and not visible:
+            title.pack(
+                side="left", fill="x", expand=True, before=collapse_button
+            )
+        elif not should_show and visible:
+            title.pack_forget()
 
     def _apply_initial_position(self, position: dict[str, int] | None) -> None:
         columns = None
@@ -430,22 +567,57 @@ class OverlayWindow:
         rows = (int(tile_count) + columns - 1) // columns
         return columns, rows
 
+    def _bind_drag_area(self, widget: tk.Widget) -> None:
+        """Bind drag start to passive widgets, excluding controls and resize grip."""
+        if widget is self.resize_grip:
+            return
+
+        try:
+            widget_class = widget.winfo_class()
+        except tk.TclError:
+            return
+
+        interactive_classes = {
+            "Button", "TButton", "Checkbutton", "TCheckbutton",
+            "Radiobutton", "TRadiobutton", "Entry", "TEntry", "Text",
+            "Spinbox", "TSpinbox", "Scale", "TScale", "Scrollbar",
+            "TScrollbar", "Listbox", "Menubutton", "TMenubutton",
+        }
+        if widget_class in interactive_classes:
+            return
+
+        widget.bind("<ButtonPress-1>", self._start_drag, add="+")
+        for child in widget.winfo_children():
+            self._bind_drag_area(child)
+
     def _start_drag(self, event: tk.Event) -> None:
         self._drag_offset = (
             event.x_root - self.window.winfo_x(),
             event.y_root - self.window.winfo_y(),
         )
+        self._drag_moved = False
+
+        # Dismiss a tile tooltip before moving the window beneath the pointer.
+        for tile in self._tiles.values():
+            if tile.canvas is event.widget:
+                tile._hide_tooltip()
+                break
 
     def _drag(self, event: tk.Event) -> None:
         if self._drag_offset is None:
             return
         x = event.x_root - self._drag_offset[0]
         y = event.y_root - self._drag_offset[1]
-        self.window.geometry(self._position_spec(x, y))
+        if x != self.window.winfo_x() or y != self.window.winfo_y():
+            self._drag_moved = True
+            self.window.geometry(self._position_spec(x, y))
 
     def _end_drag(self, _event: tk.Event) -> None:
+        moved = self._drag_moved
         self._drag_offset = None
-        self._schedule_position_save()
+        self._drag_moved = False
+        if moved:
+            self._schedule_position_save()
 
     def _start_resize(self, event: tk.Event) -> None:
         self._resize_origin = (event.x_root, self._columns)
@@ -552,13 +724,52 @@ class OverlayWindow:
         # It picks up the newly published two-second snapshot promptly.
         self._refresh_after_id = self.window.after(100, self.refresh)
 
+    def _sync_gpu_temperature_tiles(self, data: dict[str, Any]) -> None:
+        """Create temperature tiles only for GPUs with a valid sensor reading."""
+        gpu_metrics = data.get("gpus", {})
+        changed = False
+        for gpu_key_value, label in self._gpu_temp_labels.items():
+            tile_key = ("gpus", gpu_key_value, "temp")
+            metric = gpu_metrics.get(gpu_key_value) or {}
+            available = gpu_temperature_available(metric.get("temperature_c"))
+            tile = self._tiles.get(tile_key)
+
+            if available and tile is None:
+                tile = IndicatorTile(self.body, label)
+                self._tiles[tile_key] = tile
+                # Keep the order load, memory, temperature for each GPU.
+                memory_key = ("gpus", gpu_key_value, "vram")
+                try:
+                    insert_at = self._tile_order.index(memory_key) + 1
+                except ValueError:
+                    insert_at = len(self._tile_order)
+                self._tile_order.insert(insert_at, tile_key)
+                changed = True
+            elif not available and tile is not None:
+                tile._hide_tooltip()
+                try:
+                    tile.canvas.destroy()
+                except tk.TclError:
+                    pass
+                self._tiles.pop(tile_key, None)
+                try:
+                    self._tile_order.remove(tile_key)
+                except ValueError:
+                    pass
+                changed = True
+
+        if changed and self._tile_order:
+            self._arrange_tiles(self._columns, resize_window=True)
+
     def _render_snapshot(self, data: dict[str, Any]) -> None:
         """Render every indicator from the same atomic metric snapshot."""
+        self._sync_gpu_temperature_tiles(data)
         cpu = data.get("cpu")
         tile = self._tiles.get(("cpu", "cpu", "percent"))
         if tile:
             percent = cpu.get("percent") if cpu else None
             tile.draw(f"{percent:.0f}%" if percent is not None else "--", percent)
+            tile.set_tooltip(cpu_metric_tooltip(cpu))
 
         ram = data.get("ram")
         tile = self._tiles.get(("ram", "ram", "percent"))
@@ -570,8 +781,10 @@ class OverlayWindow:
             if category == "gpus":
                 metric = data.get("gpus", {}).get(key)
                 if not metric:
+                    tile.set_tooltip(f"{key}\nGPU metric unavailable")
                     tile.draw("--", None)
                     continue
+                tile.set_tooltip(gpu_metric_tooltip(metric, field))
                 if field == "load":
                     percent = metric.get("utilization_percent")
                     tile.draw(f"{percent:.0f}%" if percent is not None else "--", percent)
@@ -580,12 +793,15 @@ class OverlayWindow:
                     total = metric.get("memory_total_mb")
                     if used is not None and total is not None and total > 0:
                         percent = used / total * 100.0
-                        tile.draw(f"{percent:.0f}%", percent, f"{used:.0f}/{total:.0f}")
+                        detail = f"{used:.0f}/{total:.0f}"
+                        if len(detail) > 9:
+                            detail = f"{used / 1024:.1f}/{total / 1024:.1f}G"
+                        tile.draw(f"{percent:.0f}%", percent, detail)
                     else:
                         tile.draw("--", None)
                 elif field == "temp":
                     temperature = metric.get("temperature_c")
-                    if temperature is not None:
+                    if gpu_temperature_available(temperature):
                         limit = metric.get("temperature_limit_c") or 100.0
                         percent = (
                             (max(30.0, min(float(temperature), float(limit))) - 30.0)
@@ -629,6 +845,8 @@ class OverlayWindow:
         if self._closed:
             return
         self._closed = True
+        for tile in self._tiles.values():
+            tile._hide_tooltip()
         for after_id in (self._position_after_id, self._refresh_after_id):
             if after_id:
                 try:

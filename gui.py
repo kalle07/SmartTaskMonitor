@@ -242,9 +242,12 @@ class MainFrame(tk.Tk):
                 total = gpu.get("memory_total_bytes")
                 total_mb = round(total / 1024**2) if total is not None else "N/A"
                 backend = gpu.get("backend", "unknown")
+                memory_label = {"shared": "shared", "unknown": "memory"}.get(
+                    gpu.get("memory_kind"), "VRAM"
+                )
                 label = (
                     f"{gpu.get('name', 'Unknown GPU')} "
-                    f"({total_mb} MB VRAM / {backend})"
+                    f"({total_mb} MB {memory_label} / {backend})"
                 )
                 item_key = str(
                     gpu.get("id")
@@ -256,7 +259,9 @@ class MainFrame(tk.Tk):
                     label,
                     unique=True,
                     item_key=item_key,
-                    value=self._saved_item("gpu_items", item_key),
+                    value=self._saved_gpu(
+                        item_key, gpu.get("vendor", "gpu"), gpu.get("index", index)
+                    ),
                 )
         else:
             ttk.Label(
@@ -436,6 +441,16 @@ class MainFrame(tk.Tk):
         value = items.get(item_key, True) if isinstance(items, dict) else True
         return value if isinstance(value, bool) else True
 
+    def _saved_gpu(self, item_key: str, vendor: str, index: int) -> bool:
+        """Use legacy vendor/index preferences only until stable IDs exist."""
+        items = self.saved_config.get("gpu_items", {})
+        if item_key not in items and not any(
+            key.startswith(f"{vendor}-") and not key[len(vendor) + 1:].isdecimal()
+            for key in items
+        ):
+            item_key = f"{vendor}-{index}"
+        return self._saved_item("gpu_items", item_key)
+
     def _add_checkbox(
         self, parent, label: str, variable: tk.BooleanVar
     ) -> None:
@@ -549,7 +564,12 @@ class MainFrame(tk.Tk):
             {
                 "cpu_info": self.hardware_info.get("cpu_info", {}),
                 "ram_info": self.hardware_info.get("ram_info", {}),
-                "gpu_info": self.hardware_info.get("gpu_info", []),
+                "gpu_info": [
+                    gpu for gpu in self.hardware_info.get("gpu_info", [])
+                    if not closed
+                    and gpu.get("id") in self.item_variables["gpu_items"]
+                    and self.item_variables["gpu_items"][gpu["id"]].get()
+                ],
                 "network_adapters": self.hardware_info.get("network_adapters", []),
                 "drive_map": self.hardware_info.get("drive_map", {}),
             }

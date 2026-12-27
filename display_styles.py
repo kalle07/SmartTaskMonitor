@@ -1,6 +1,8 @@
 """Shared visual rules for tray and overlay indicators."""
 from __future__ import annotations
 
+import math
+
 DRIVE_COLOR_RGB: dict[str, tuple[int, int, int]] = {
     "gray": (160, 160, 160),
     "green": (0, 128, 0),
@@ -8,6 +10,21 @@ DRIVE_COLOR_RGB: dict[str, tuple[int, int, int]] = {
     "yellow": (220, 220, 0),
 }
 DRIVE_ACTIVITY_THRESHOLD_MB_S = 2.0
+
+
+def gpu_key(vendor: str, index: int) -> str:
+    """Keep the same per-vendor identity in the tray and overlay."""
+    prefix = {"nvidia": "N", "amd": "A", "intel": "I"}.get(vendor.lower(), "G")
+    return f"{prefix}{index}"
+
+
+def gpu_temperature_available(value: object) -> bool:
+    """Return True only for a plausible, non-zero GPU temperature reading."""
+    try:
+        temperature = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(temperature) and 0.0 < temperature <= 150.0
 
 
 def get_drive_activity_color(read_mb_s: float, write_mb_s: float) -> str:

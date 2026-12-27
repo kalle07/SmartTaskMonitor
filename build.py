@@ -6,7 +6,7 @@ import shutil
 
 import PyInstaller.__main__
 
-APP_NAME = "SmartTaskMonitor"
+APP_NAME = "SmartTaskMonitor_by_Sevenof9"
 
 for folder in ("build", "dist", "__pycache__"):
     if os.path.exists(folder):
@@ -24,8 +24,9 @@ options = [
 ]
 
 hidden_imports = [
-    "win32com", "pythoncom", "pystray", "pystray._win32", "pystray._base",
-    "wmi", "pynvml", "PIL", "difflib", "psutil", "tkinter", "tkinter.ttk",
+    "win32com", "win32com.client", "pythoncom", "wmi_access",
+    "pystray", "pystray._win32", "pystray._base", "pynvml", "PIL",
+    "difflib", "psutil", "tkinter", "tkinter.ttk", "windows_gpu", "win32pdh",
 ]
 for module in hidden_imports:
     options.append(f"--hidden-import={module}")
